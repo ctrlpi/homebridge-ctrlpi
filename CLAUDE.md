@@ -174,6 +174,13 @@ wanted config with the agent's stored `gpios` (read once per setup by `pushCallb
 POSTs a pin that differs, comparing the way the agents store fields (`watched` only as true, `max`
 only when nonzero, `pullup` only on inputs). Never send a field the agents do not know (lock.ts
 used to send `pulse`): it would never match, so that pin would be reconfigured on every start.
+Nothing is written to an output at startup. A pulsed pin (one with a `max`: a `pulse` switch,
+the garage relay, a latching valve's two relays, the shades relays, the irrigation zones, a
+`lockType` 0 or 2 lock) also carries `init: 0`, so every claim of it (a config change, the
+agent's own restart) starts it at rest. Without it a re-claim can leave a reversed pin at 1 (on
+the Pi 5 the line comes back low), and the agent's `max` then puts every pulse back to that 1,
+since it restores the level from before the write. A held pin (`max` 0) gets no `init`, so a
+claim never forces its state.
 
 - **Pin script** (`script` on a device with a `gpio`; on a measured device `script` stays the sensor script): `validateConfiguration()` checks it and stores the agents' canonical form (`pinScriptError()` / `canonicalPinScript()` in `validation.ts`: `[on:|off:]<file> [args]`, no space after the prefix); a device with no gpio of its own ignores it. `CtrlPiAccessory.configureOwnPin()` (`accessories/base.ts`) pushes it with the device's own `gpio` only, as `script: this.device.script ?? null`; `Agent.configurePin()` turns `null` into `''` when the agent's stored pin still has a script (so a device without one clears it) or drops it, so an agent older than 0.9.50 never gets the field, and `pinMatches()` compares `script` as `(have || '') === (value || '')`. The settings form's one `script` field serves both uses. Tests: `test/validation.mjs` and `test/tests.mjs` (the Porch light).
 

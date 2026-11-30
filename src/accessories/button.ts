@@ -7,6 +7,8 @@ import type { WebhookEvent } from '../types.js';
 const LONG_PRESS_DELAY = 1500;
 /** The window a press is decided in, measured from its 1. */
 const PRESS_WINDOW = 3000;
+/** A 0 this long after another 0 is a new tap, not the agent repeating the last one. */
+const LONE_TAP_GAP = 2000;
 
 /**
  * A momentary button on a GPIO input, as a StatelessProgrammableSwitch.
@@ -16,10 +18,18 @@ const PRESS_WINDOW = 3000;
  * - a second 1 is a double press
  * - a 0 after 1.5 s is a long press
  * - otherwise (a 0 before 1.5 s, or no 0 at all) a single press, at 3 s
+ *
+ * The ESP32 and Pico agents send a pin's value as it is when the webhook goes out, not as
+ * it was at the edge, so a quick tap can arrive as a lone 0 (its 1 never seen), often sent
+ * twice about 1.3 s apart. A 0 that follows another 0 by more than LONE_TAP_GAP counts as a
+ * tap: a press already released. A 0 sooner than that is taken for the repeat, so two taps
+ * under 2 s apart from those agents make one press; a 0 after a 1 is that 1's release.
  */
 export class ButtonAccessory extends CtrlPiAccessory {
   private pressedAt?: number;
   private released = false;
+  private lastPressed = false;
+  private lastEdgeAt = 0;
   private windowTimer?: NodeJS.Timeout;
 
   protected createService(): Service {
@@ -54,13 +64,17 @@ export class ButtonAccessory extends CtrlPiAccessory {
 
   private edge(pressed: boolean): void {
     const { Characteristic: C } = this.platform;
-    if (pressed) {
+    const now = Date.now();
+    const loneTap = !pressed && !this.lastPressed && now - this.lastEdgeAt > LONE_TAP_GAP;
+    this.lastPressed = pressed;
+    this.lastEdgeAt = now;
+    if (pressed || loneTap) {
       if (this.pressedAt !== undefined) {
         this.done(C.ProgrammableSwitchEvent.DOUBLE_PRESS, 'double press');
         return;
       }
-      this.pressedAt = Date.now();
-      this.released = false;
+      this.pressedAt = now;
+      this.released = loneTap;   // a lone tap's 0 is its release
       this.windowTimer = setTimeout(
         () => this.done(C.ProgrammableSwitchEvent.SINGLE_PRESS, 'single press'), PRESS_WINDOW);
       this.windowTimer.unref();

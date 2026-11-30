@@ -61,6 +61,7 @@ export class GarageDoorAccessory extends CtrlPiAccessory {
       // The agent times the pulse and caps it, so a plugin crash mid-pulse cannot
       // leave the relay energised and the opener running.
       max: pulseMs / 1000,
+      init: 0,
       watched: false,
     });
 

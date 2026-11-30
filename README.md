@@ -1,7 +1,7 @@
 # Homebridge ctrlPi
 
 [![Platform: Homebridge](https://img.shields.io/badge/platform-Homebridge%201.8%20%7C%202.0%2B-006400.svg)](#install)
-[![Version 0.9.83](https://img.shields.io/badge/version-0.9.83-blue.svg)](https://github.com/ctrlpi/homebridge-ctrlpi/tags)
+[![Version 0.9.84](https://img.shields.io/badge/version-0.9.84-blue.svg)](https://github.com/ctrlpi/homebridge-ctrlpi/tags)
 [![Auth: Api-Key](https://img.shields.io/badge/auth-Api--Key-orange.svg)](#authentication)
 [![Agents: Pi, Pico & ESP32](https://img.shields.io/badge/agents-Pi%2C%20Pico%20%26%20ESP32-006400.svg)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-188038.svg)](LICENSE)
@@ -17,18 +17,13 @@ Runs wherever Homebridge runs, secured with API key authentication, configured e
 This plugin holds **no GPIO logic of its own**. Homebridge does not have to run on the Pi: every pin is read and driven over HTTP against a [`pi-gpio-api`](https://github.com/ctrlpi/pi-gpio-api) Pi, a [`pico-gpio-api`](https://github.com/ctrlpi/pico-gpio-api) Pico W, or an [`esp32-gpio-api`](https://github.com/ctrlpi/esp32-gpio-api) ESP32, so one Homebridge instance can front every board in the house.
 
 ```
-[Apple Home]
+Apple Home
         │  HomeKit (HAP)
         ▼
-[Homebridge + homebridge-ctrlpi]
-        │  REST (GET/POST, Api-Key per agent)
-        ├────→ [pi5       192.168.1.50:8314]   (pi-gpio-api on a Raspberry Pi 5)
-        ├────→ [kitchen   192.168.1.53:8314]   (pi-gpio-api on a Zero 2 W)
-        ├────→ [shed      192.168.1.51:8314]   (pico-gpio-api on a Pico W)
-        ├────→ [porch     192.168.1.52:8314]   (esp32-gpio-api on an ESP32)
-        └────→ [garden    192.168.1.54:8314]   (esp32-gpio-api on an ESP32-S3)
-        ▲
-        └── watched-pin callbacks back to :8318, Api-Key per agent
+  Homebridge + homebridge-ctrlpi  ◄── pin events (:8318)
+        │  REST + Api-Key
+        ▼
+  Pi · Pico W · ESP32 agents (:8314)
 ```
 
 ## Install
@@ -284,6 +279,8 @@ The state the plugin persists, besides what Homebridge itself keeps in its acces
 | `/home/pi/.ctrlpi/agents-config.json` | The shared agent list. Read only: the plugin never writes it |
 
 ## Tests
+
+Run the test suite with:
 
 ```bash
 npm install

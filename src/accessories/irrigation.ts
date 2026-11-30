@@ -117,6 +117,7 @@ export class IrrigationAccessory extends CtrlPiAccessory {
         type: 'output',
         reversed: zone.reversed ?? false,
         max: HOMEKIT_MAX_RUN,
+        init: 0,
         watched: false,
       });
     }

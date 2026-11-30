@@ -65,6 +65,7 @@ export class SwitchLikeAccessory extends CtrlPiAccessory {
       // A pulse is timed by the AGENT: `max` caps how long the pin may stay driven,
       // so a plugin restart mid-pulse cannot leave the pin latched on.
       max: this.device.pulse ? (this.device.duration ?? 2) : 0,
+      ...(this.device.pulse ? { init: 0 } : {}),
     });
     if (this.device.inUseGpio !== undefined) {
       await this.agent.configurePin(this.device.inUseGpio, {

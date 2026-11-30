@@ -88,6 +88,7 @@ export class ValveAccessory extends CtrlPiAccessory {
       reversed: this.device.reversed ?? false,
       watched: this.wiring !== 2,
       max: this.wiring === 2 ? (pulseMs / 1000) : 0,
+      ...(this.wiring === 2 ? { init: 0 } : {}),
     });
     if (this.wiring === 2) {
       if (this.device.closeGpio === undefined) {
@@ -98,6 +99,7 @@ export class ValveAccessory extends CtrlPiAccessory {
         type: 'output',
         reversed: this.device.closeReversed ?? this.device.reversed ?? false,
         max: pulseMs / 1000,
+        init: 0,
         watched: false,
       });
     }

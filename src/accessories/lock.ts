@@ -56,6 +56,10 @@ export class LockAccessory extends CtrlPiAccessory {
     // With a door sensor installed, the locking relay waits for its first reading.
     this.doorClosed = this.device.doorSensor === undefined;
 
+    // A pulsed lock's relays rest at 0, so their pins carry `init: 0`: every time the agent
+    // claims one (this config, a later change, the agent's own restart) it starts at rest,
+    // reversed or not. Without it a re-claim can leave a reversed pin at 1 (a relay held on),
+    // and the agent's `max` then puts every pulse back to that 1.
     if (this.wiring === 2) {
       if (this.device.closeGpio === undefined) {
         throw new Error(`Lock '${this.device.name}' is motorized (type 2) but has no closeGpio (lock pin).`);
@@ -64,6 +68,7 @@ export class LockAccessory extends CtrlPiAccessory {
         name: `${this.device.name} lock`,
         type: 'output',
         reversed: this.device.closeReversed ?? this.device.reversed ?? false,
+        init: 0,
       });
     }
 
@@ -75,6 +80,7 @@ export class LockAccessory extends CtrlPiAccessory {
         // Type 0 is pulse-to-unlock (momentary), type 2 pulsed, type 1 hold-to-lock.
         // For the pulsed types the agent caps the pin at the pulse length; type 1 has no cap.
         max: this.wiring === 1 ? 0 : (this.device.duration ?? 3),
+        ...(this.wiring === 1 ? {} : { init: 0 }),
       });
     }
 

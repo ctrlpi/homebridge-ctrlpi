@@ -61,6 +61,7 @@ export class ShadesAccessory extends CtrlPiAccessory {
       type: 'output',
       reversed: this.device.reversed ?? false,
       max: upMax,
+      init: 0,
       watched: false,
     });
 
@@ -70,6 +71,7 @@ export class ShadesAccessory extends CtrlPiAccessory {
         type: 'output',
         reversed: this.device.closeReversed ?? this.device.reversed ?? false,
         max: downMax,
+        init: 0,
         watched: false,
       });
     }

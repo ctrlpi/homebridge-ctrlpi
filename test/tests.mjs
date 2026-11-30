@@ -51,6 +51,8 @@ ok('bridges.homebridge_key is a 12-char key', (state.config.bridges.homebridge_k
 ok('bridges.homekit left untouched', !state.config.bridges.homekit && !state.config.bridges.homekit_key,
   JSON.stringify({ homekit: state.config.bridges.homekit, homekit_key: state.config.bridges.homekit_key }));
 ok('garage relay -> output, pulse capped by agent', g['26']?.type === 'output' && g['26']?.max === 2, JSON.stringify(g['26']));
+ok('garage relay rests at 0 on every claim (init 0)', g['26']?.init === 0, JSON.stringify(g['26']));
+ok('held lightbulb pin has no init', g['6'] && !('init' in g['6']), JSON.stringify(g['6']));
 ok('close sensor -> watched input', g['13']?.type === 'input' && g['13']?.watched === true);
 ok('open sensor  -> watched input', g['19']?.type === 'input' && g['19']?.watched === true);
 
@@ -164,7 +166,34 @@ ok('1 and 0 after 1.5 s -> long press', presses.join() === `${PSE.LONG_PRESS}`, 
 presses = [];
 await post(goodKey, { gpio: 21, value: 0 });
 await sleep(200);
-ok('a 0 with no press fires nothing', presses.length === 0, presses.join());
+ok('a 0 right after a release fires nothing', presses.length === 0, presses.join());
+
+// The ESP32 and Pico agents send the pin's value when the webhook goes out, so a quick tap
+// can arrive as a lone 0, often repeated about 1.3 s later. A 0 more than 2 s after the last
+// 0 is a tap; one sooner is the repeat; a 0 after a 1 is only its release.
+console.log('\n--- button: a lone 0 from an ESP32 or Pico agent is a tap');
+await sleep(2100);
+presses = [];
+await post(goodKey, { gpio: 21, value: 0 });
+await sleep(1300);
+await post(goodKey, { gpio: 21, value: 0 });
+await sleep(1900);
+ok('lone 0, repeated 1.3 s later -> one single press', presses.join() === `${PSE.SINGLE_PRESS}`, presses.join());
+await sleep(2100);
+presses = [];
+await post(goodKey, { gpio: 21, value: 0 });
+await sleep(500);
+await post(goodKey, { gpio: 21, value: 1 });
+await sleep(100);
+ok('lone 0 then a 1 within 3 s -> double press', presses.join() === `${PSE.DOUBLE_PRESS}`, presses.join());
+await post(goodKey, { gpio: 21, value: 0 });
+await sleep(2100);
+presses = [];
+await post(goodKey, { gpio: 21, value: 1 });
+await sleep(3200);
+await post(goodKey, { gpio: 21, value: 0 });
+await sleep(3200);
+ok('a 0 after a 1 held past 3 s is its release, not a tap', presses.join() === `${PSE.SINGLE_PRESS}`, presses.join());
 
 // The state a garage door comes up in is inferred, not read, whenever no sensor is
 // triggered. A close sensor that is NOT triggered is positive evidence the door is not
@@ -370,6 +399,15 @@ await runLockTest({ lockType: 0, duration: 0.1 }, {}, async (h, st, a) => {
   ok('Auto-relocks after timer', h.lockCurrentState === C.LockCurrentState.SECURED);
 });
 
+// A pulsed lock's pins carry init 0, so the agent claims them at rest (reversed or not); a
+// fail-safe lock (type 1) has no fixed rest and gets none.
+await runLockTest({ lockType: 0, duration: 0.1, reversed: true }, {}, async (h, st) => {
+  ok('Fail-secure lock pin configured with init 0', st.config.gpios['10']?.init === 0, st.config.gpios['10']);
+});
+await runLockTest({ lockType: 1 }, {}, async (h, st) => {
+  ok('Fail-safe lock pin has no init', st.config.gpios['10'] && !('init' in st.config.gpios['10']), st.config.gpios['10']);
+});
+
 await runLockTest({ lockType: 1 }, {}, async (h, st, a) => {
   const C = a.hap.Characteristic;
 
@@ -431,6 +469,7 @@ console.log('\n--- shades: timing and limit sensors');
 await runShadesTest({ closeGpio: undefined, pulse: true, duration: 0.01, timeToOpen: 0.1, timeToClose: 0.1 }, async (h, st) => {
   ok('Momentary shades without closeGpio configure one relay', !!st.config.gpios['11'] && !st.config.gpios['12'],
     JSON.stringify(st.config.gpios));
+  ok('...with init 0', st.config.gpios['11']?.init === 0, JSON.stringify(st.config.gpios['11']));
   h.service.getCharacteristic('TargetPosition').handlers.set(100);
   await sleep(200);
   h.service.getCharacteristic('TargetPosition').handlers.set(0);
@@ -478,6 +517,8 @@ await runIrrigationTest({ zones: [{ gpio: 20, name: 'Lawn' }, { gpio: 21, name: 
   ok('Master created', h.service.displayName === 'Sprinklers');
   const child = h.childServices.get(21);
   ok('Child zones created', !!child);
+  ok('Zone pins configured with init 0', st.config.gpios['20']?.init === 0 && st.config.gpios['21']?.init === 0,
+    JSON.stringify(st.config.gpios));
 
   await child.service.getCharacteristic('Active').handlers.set(1);
   await sleep(50);
