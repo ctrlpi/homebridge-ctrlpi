@@ -1,6 +1,7 @@
 import type { CharacteristicValue, Service } from 'homebridge';
 
 import { CtrlPiAccessory } from './base.js';
+import type { WebhookEvent } from '../types.js';
 
 /** The longest run the Home app can ask for: HomeKit's SetDuration tops out at an hour. */
 const HOMEKIT_MAX_RUN = 3600;
@@ -104,7 +105,7 @@ export class IrrigationAccessory extends CtrlPiAccessory {
   }
 
   watchedPins(): number[] {
-    return [];
+    return (this.device.zones ?? []).map(z => z.gpio);
   }
 
   async configureAgent(): Promise<void> {
@@ -118,21 +119,32 @@ export class IrrigationAccessory extends CtrlPiAccessory {
         reversed: zone.reversed ?? false,
         max: HOMEKIT_MAX_RUN,
         init: 0,
-        watched: false,
+        // Watched, so Home follows a run the agent ends (or one still running after a restart).
+        watched: true,
       });
+      const child = this.childServices.get(zone.gpio);
+      if (child && !child.timer) {
+        // Read, never write: a zone still running after a Homebridge restart shows as on. Its
+        // remaining time is unknown; the agent's `duration` ends the run and its event clears it.
+        const on = (await this.agent.readPin(zone.gpio)).value === 1 ? 1 : 0;
+        child.active = on;
+        child.inUse = on;
+        child.service.updateCharacteristic(C.Active, on);
+        child.service.updateCharacteristic(C.InUse, on);
+      }
     }
 
-    // Master state initialization
-    this.active = C.Active.ACTIVE;
-    this.inUse = C.InUse.NOT_IN_USE;
+    // The master switch is the user's, kept in the cached accessory across restarts (on at first).
+    this.active = this.accessory.context.active ?? C.Active.ACTIVE;
     this.service.updateCharacteristic(C.Active, this.active);
-    this.service.updateCharacteristic(C.InUse, this.inUse);
+    this.updateMasterInUse();
   }
 
   private async setActive(value: CharacteristicValue): Promise<void> {
     await this.wrap(async () => {
       const { Characteristic: C } = this.platform;
       this.active = value as number;
+      this.accessory.context.active = this.active;
 
       if (this.active === C.Active.INACTIVE) {
         // Shut off all zones immediately
@@ -166,6 +178,7 @@ export class IrrigationAccessory extends CtrlPiAccessory {
       if (wantActive) {
         if (this.active !== C.Active.ACTIVE) {
           this.active = C.Active.ACTIVE;
+          this.accessory.context.active = this.active;
           this.service.updateCharacteristic(C.Active, this.active);
         }
 
@@ -216,8 +229,27 @@ export class IrrigationAccessory extends CtrlPiAccessory {
     this.service.updateCharacteristic(C.InUse, this.inUse);
   }
 
-  /** Zone pins are not watched, so no pin events arrive. */
-  onEvent(): void {
-    // nothing to do
+  /** A zone that turns off on the agent (its `duration` ran out, or a write from elsewhere). */
+  onEvent(event: WebhookEvent): void {
+    const { Characteristic: C } = this.platform;
+    const child = this.childServices.get(event.gpio);
+    if (!child) {
+      return;
+    }
+    const on = event.value === 1 ? 1 : 0;
+    if (!on && child.timer) {
+      clearTimeout(child.timer);
+      child.timer = undefined;
+    }
+    child.active = on;
+    child.inUse = on;
+    if (!on) {
+      child.remaining = 0;
+      child.endAt = 0;
+      child.service.updateCharacteristic(C.RemainingDuration, 0);
+    }
+    child.service.updateCharacteristic(C.Active, on);
+    child.service.updateCharacteristic(C.InUse, on);
+    this.updateMasterInUse();
   }
 }

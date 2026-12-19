@@ -23,7 +23,7 @@ class Char {
     this.name = name; this.value = null; this.handlers = {};
   }
   onGet(fn) {
-    this.handlers.get = fn; return this;
+    this.handlers.get = fn; this.getHandler = fn; return this;
   }
   onSet(fn) {
     this.handlers.set = fn; return this;
@@ -35,6 +35,9 @@ class Char {
 class Svc {
   constructor(type, displayName, subtype) {
     this.type = type; this.displayName = displayName; this.subtype = subtype; this.chars = new Map();
+  }
+  get characteristics() {
+    return [...this.chars.values()];
   }
   getCharacteristic(c) {
     const key = typeof c === 'string' ? c : c.__name;

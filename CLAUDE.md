@@ -121,7 +121,7 @@ subclass must not rely on its own field initialisers there (see the comments in 
 ### Units
 
 Pulse and travel times (`duration`, `timeToOpen`, `timeToClose`) are **seconds**; `valveDuration`,
-zone `duration`, `tooLong` and `rescan` are **minutes**; `interval` is seconds. `Agent.writePin()`
+zone `duration`, `tooLong`, `rescan` and `pinCheck` are **minutes**; `interval` is seconds. `Agent.writePin()`
 takes milliseconds and sends the agent seconds. `valve.ts` converts `valveDuration` to seconds in
 place on the device object, once, in `createService()`.
 
@@ -165,6 +165,9 @@ config back**, and only then sets `configured`. A refused POST from a known agen
 as a warning; the agent's own delivery retry then lands. Anything else refused is logged as
 `[SECURITY] Cyber attack: ...`. Older agents (before 0.9.21) ignore the fields and get a clear
 upgrade error in the log; they count as set up (reachable), so the retry timer leaves them alone.
+The key an agent had before its last setup stays accepted for `KEY_GRACE` (60 s) after the new
+one is pushed (`previousKeys`, deleted by a timer): an event the agent queued earlier, and its
+retries, still carry it, and would otherwise be refused and logged as an attack.
 
 ### A restart must not touch outputs
 
@@ -179,10 +182,58 @@ the garage relay, a latching valve's two relays, the shades relays, the irrigati
 `lockType` 0 or 2 lock) also carries `init: 0`, so every claim of it (a config change, the
 agent's own restart) starts it at rest. Without it a re-claim can leave a reversed pin at 1 (on
 the Pi 5 the line comes back low), and the agent's `max` then puts every pulse back to that 1,
-since it restores the level from before the write. A held pin (`max` 0) gets no `init`, so a
-claim never forces its state.
+since it restores the level from before the write. A held switch-like pin (a switch, outlet,
+light or fan not in `pulse` mode) and a fail-safe lock's pin carry `init: "last"`: the agent saves
+the level on every write and restores it when it starts, so a light that was on, or a maglock that
+was locked, comes back as it was after the agent reboots. A valve's held pin gets no `init`, so it
+comes back closed: an agent reboot mid-run would otherwise reopen it with no `duration` running.
+On the first start after this changed, each of those pins is reconfigured once to add the `init`.
 
 - **Pin script** (`script` on a device with a `gpio`; on a measured device `script` stays the sensor script): `validateConfiguration()` checks it and stores the agents' canonical form (`pinScriptError()` / `canonicalPinScript()` in `validation.ts`: `[on:|off:]<file> [args]`, no space after the prefix); a device with no gpio of its own ignores it. `CtrlPiAccessory.configureOwnPin()` (`accessories/base.ts`) pushes it with the device's own `gpio` only, as `script: this.device.script ?? null`; `Agent.configurePin()` turns `null` into `''` when the agent's stored pin still has a script (so a device without one clears it) or drops it, so an agent older than 0.9.50 never gets the field, and `pinMatches()` compares `script` as `(have || '') === (value || '')`. The settings form's one `script` field serves both uses. Tests: `test/validation.mjs` and `test/tests.mjs` (the Porch light).
+
+### State after a restart
+
+- **Valve**: the run time (`valveDuration`, or Home's SetDuration) goes to the agent as the write's
+  `duration`, so the valve still closes if Homebridge restarts mid-run. `valve.ts` keeps its own
+  timer as a backup. The agent's revert restores the level from before the write, so an open valve
+  given a new run is closed first (one write of the closed level), and the run's revert ends closed. A latching valve (`valveType` 2) with `inUseGpio` takes Active
+  from that sensor, at setup and on every event, so a valve moved by hand shows where it is.
+- **Fail-safe lock** (`lockType` 1) with no `lockedSensor`: its held pin is its state. It is read
+  at setup (1 locked, 0 unlocked; locked if the read fails) and configured `watched`, so a write
+  from another client, or the agent's restart, is followed (`followsPin` in `lock.ts`). With a
+  `lockedSensor` the sensor decides and the pin is not watched.
+
+- **Irrigation**: the zone pins are `watched`, so Home follows a run the agent ends (its
+  `duration`) or a write from elsewhere (`onEvent()`). Each zone pin is read at setup (read, never
+  written), so a zone still running after a Homebridge restart shows as on; its remaining time is
+  unknown until the agent's event ends it. The master switch's Active is the user's, kept in
+  `accessory.context.active` across restarts (on at first), no longer forced on by every setup.
+- **Outlet and switch**: an outlet's `inUseGpio` is read at setup, and a switch found on at
+  setup starts its `tooLong` timer (a later setup keeps the start it already has).
+
+### Reachability
+
+`Agent` (`agent-api.ts`) tracks whether its agent answers: a request that gets no answer is a
+miss, two in a row (`MISSES_TO_DOWN`) mark it unreachable, and any answer, or an authenticated
+event (`noteAnswer()` in the listener), marks it reachable again. The platform asks every agent
+with accessories for `/hello` each minute (`checkHealth()`, `HEALTH_INTERVAL`), and an agent whose
+setup push fails is `markUnreachable()` at once. `onReachability` calls `reachabilityChanged()`:
+going down, every accessory of the agent answers its reads with No Response (`guardReads()` in
+`base.ts` wraps each `onGet`; HomeKit has no reachable flag, and a lock, valve, garage door or
+shades would otherwise answer with the state kept here); coming back, `setUpAgent()` runs again
+(callback, pins, a fresh read of every accessory) and they read normally once it is done. The
+test harness's fake characteristics keep `getHandler` and services list `characteristics`, as
+hap-nodejs does, so `guardReads()` works there too.
+
+### Pin check
+
+Every `pinCheck` minutes (Plugin setup in the form; default 10, 0 off, at most 1440,
+`validatePinCheck()`) `checkPins()` reads all pins of each agent that is set up and reachable, one
+`GET /gpio/read` per agent (`Agent.readAllPins()`). `lastValues` holds the last value seen of each
+watched pin (`${agent}:${gpio}`): filled by `rememberPins()` after each setup and by every event in
+`dispatch()`. A routed pin whose value differs goes to its accessories' `onEvent()` as if its event
+had arrived, and is logged as missed. Buttons are left out (a value is not a press). Tests: the
+"pin check" block in `test/tests.mjs`.
 
 ## Sensors are configured, not looked up
 
@@ -190,7 +241,7 @@ A `temperature` / `humidity` / `lux` device names a **`script`**, not an existin
 calls `POST /sensor/config/{name}` on every start to create it, named after the device slugified
 (`Attic Temp` -> `attic-temp`), so nothing has to exist on the agent first and there is no second
 name to keep in step. `field` picks one value out of a multi-field reading. `interval` is the poll
-period in seconds, **default 900** (15 minutes); these are the only devices that poll at all.
+period in seconds, **default 900** (15 minutes); the pin check above reads only watched pins.
 
 ## Development
 

@@ -112,6 +112,11 @@ export class ValveAccessory extends CtrlPiAccessory {
         watched: true,
       });
       this.inUse = (await this.agent.readPin(this.device.inUseGpio)).value === 1;
+      if (this.wiring === 2) {
+        // A latching valve's relays say nothing about where it is: its position sensor does.
+        this.active = this.inUse;
+        this.push();
+      }
     }
 
     if (this.wiring !== 2) {
@@ -141,7 +146,15 @@ export class ValveAccessory extends CtrlPiAccessory {
         // Normally-open wiring energises the relay to SHUT the valve, so the pin
         // level for "open" is the inverse of what normally-closed wiring wants.
         const level = this.wiring === 1 ? (open ? 0 : 1) : (open ? 1 : 0);
-        await this.agent.writePin(this.device.gpio!, level);
+        // The run time goes to the agent as `duration`, so the valve still closes when this
+        // plugin restarts mid-run. The timer below stays as a backup.
+        const seconds = open ? (this.device.valveDuration ?? 0) : 0;
+        if (seconds > 0 && this.active) {
+          // An open valve given a new run is closed first: the agent's `duration` restores the
+          // level from before the write, so without it the valve would stay open when the run ends.
+          await this.agent.writePin(this.device.gpio!, level === 1 ? 0 : 1);
+        }
+        await this.agent.writePin(this.device.gpio!, level, seconds > 0 ? seconds * 1000 : undefined);
       }
     });
     this.active = open;
@@ -173,6 +186,13 @@ export class ValveAccessory extends CtrlPiAccessory {
     if (event.gpio === this.device.inUseGpio) {
       this.inUse = event.value === 1;
       this.log.info(`${this.tag} ${this.where} - in use changed to ${this.inUse}`);
+      if (this.wiring === 2) {
+        // A latching valve's position sensor is its state, including when it is moved by hand.
+        this.active = this.inUse;
+        if (!this.active) {
+          this.scheduleAutoClose(false);
+        }
+      }
       this.push();
       return;
     }

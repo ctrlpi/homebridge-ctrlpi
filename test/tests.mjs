@@ -52,7 +52,7 @@ ok('bridges.homekit left untouched', !state.config.bridges.homekit && !state.con
   JSON.stringify({ homekit: state.config.bridges.homekit, homekit_key: state.config.bridges.homekit_key }));
 ok('garage relay -> output, pulse capped by agent', g['26']?.type === 'output' && g['26']?.max === 2, JSON.stringify(g['26']));
 ok('garage relay rests at 0 on every claim (init 0)', g['26']?.init === 0, JSON.stringify(g['26']));
-ok('held lightbulb pin has no init', g['6'] && !('init' in g['6']), JSON.stringify(g['6']));
+ok('held lightbulb pin comes back as it was (init last)', g['6']?.init === 'last', JSON.stringify(g['6']));
 ok('close sensor -> watched input', g['13']?.type === 'input' && g['13']?.watched === true);
 ok('open sensor  -> watched input', g['19']?.type === 'input' && g['19']?.watched === true);
 
@@ -405,8 +405,80 @@ await runLockTest({ lockType: 0, duration: 0.1, reversed: true }, {}, async (h, 
   ok('Fail-secure lock pin configured with init 0', st.config.gpios['10']?.init === 0, st.config.gpios['10']);
 });
 await runLockTest({ lockType: 1 }, {}, async (h, st) => {
-  ok('Fail-safe lock pin has no init', st.config.gpios['10'] && !('init' in st.config.gpios['10']), st.config.gpios['10']);
+  ok('Fail-safe lock pin comes back as it was (init last)', st.config.gpios['10']?.init === 'last', st.config.gpios['10']);
 });
+
+// A fail-safe lock with no locked sensor starts from its held pin: 0 (unpowered) is unlocked.
+await runLockTest({ lockType: 1 }, { 10: 0 }, async (h, st, a) => {
+  const C = a.hap.Characteristic;
+  ok('Startup fail-safe with pin 0 -> UNSECURED', h.lockCurrentState === C.LockCurrentState.UNSECURED);
+  ok('Startup fail-safe writes nothing', !st.calls.some(c => c.path.startsWith('/gpio/write/')));
+});
+await runLockTest({ lockType: 1 }, { 10: 1 }, async (h, st, a) => {
+  const C = a.hap.Characteristic;
+  ok('Startup fail-safe with pin 1 -> SECURED', h.lockCurrentState === C.LockCurrentState.SECURED);
+});
+// ...and its pin is watched, so a change made elsewhere (or by the agent's restart) is followed.
+await runLockTest({ lockType: 1 }, { 10: 1 }, async (h, st, a) => {
+  const C = a.hap.Characteristic;
+  ok('Fail-safe lock pin is watched', st.config.gpios['10']?.watched === true, st.config.gpios['10']);
+  h.onEvent({ gpio: 10, value: 0 });
+  ok('Fail-safe pin event 0 -> UNSECURED', h.lockCurrentState === C.LockCurrentState.UNSECURED);
+  h.onEvent({ gpio: 10, value: 1 });
+  ok('Fail-safe pin event 1 -> SECURED', h.lockCurrentState === C.LockCurrentState.SECURED);
+});
+await runLockTest({ lockType: 1, lockedSensor: 13 }, {}, async (h, st) => {
+  ok('Fail-safe lock with a locked sensor does not watch its pin', st.config.gpios['10'] && !st.config.gpios['10'].watched, st.config.gpios['10']);
+});
+
+// Reachability: an agent that misses two /hello checks has its accessories answer No Response,
+// and once it answers again it is set up again and they read normally.
+{
+  const p = port++;
+  let { server: srv } = await startMockAgent(p, 'mockpi');
+  const a = makeApi();
+  const plat = new CtrlPiPlatform(makeLog(), {
+    platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: p + 100,
+    agents: [{ name: 'mockpi', ip: '127.0.0.1', port: p, api_key: 'test-key' }],
+    devices: [{ agent: 'mockpi', name: 'GoneDoor', accessory: 'lock', gpio: 10, lockType: 1 }],
+  }, a);
+  a.emit('didFinishLaunching');
+  await sleep(400);
+  const h = plat.handlers.find(x => x.device.name === 'GoneDoor');
+  const read = () => h.service.getCharacteristic('LockCurrentState').handlers.get();
+  await read();
+  ok('Reachable agent: lock state reads', true);
+
+  srv.close();
+  srv.closeAllConnections?.();
+  await sleep(50);
+  plat.checkHealth();
+  await sleep(100);
+  ok('One missed check changes nothing', plat.agents.get('mockpi').reachable === true);
+  plat.checkHealth();
+  await sleep(100);
+  ok('Two missed checks: agent unreachable', plat.agents.get('mockpi').reachable === false);
+  let status;
+  try {
+    await read();
+  } catch (e) {
+    status = e.hapStatus;
+  }
+  ok('Unreachable agent: lock state read answers No Response', status === -70402, status);
+
+  ({ server: srv } = await startMockAgent(p, 'mockpi'));
+  plat.checkHealth();
+  await sleep(400);
+  ok('Agent answers again: reachable', plat.agents.get('mockpi').reachable === true);
+  let again = true;
+  try {
+    await read();
+  } catch {
+    again = false;
+  }
+  ok('Agent back: lock state reads again', again);
+  srv.close(); plat.listener?.close();
+}
 
 await runLockTest({ lockType: 1 }, {}, async (h, st, a) => {
   const C = a.hap.Characteristic;
@@ -535,6 +607,139 @@ await runIrrigationTest({ zones: [{ gpio: 20, name: 'Lawn' }, { gpio: 21, name: 
 
 });
 
+// A new setup pushes a new key; the previous one is still accepted for 60 s (an event the agent
+// queued earlier, and its retries, carry it), a wrong one never.
+console.log('\n--- callback key: the previous key is accepted for a while');
+{
+  const p = port++;
+  const { server: srv } = await startMockAgent(p, 'mockpi');
+  const a = makeApi();
+  const plat = new CtrlPiPlatform(makeLog(), {
+    platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: p + 100,
+    agents: [{ name: 'mockpi', ip: '127.0.0.1', port: p, api_key: 'test-key' }],
+    devices: [{ agent: 'mockpi', name: 'Hall', accessory: 'switch', gpio: 5 }],
+  }, a);
+  a.emit('didFinishLaunching');
+  await sleep(400);
+  const first = plat.callbackKeys.get('mockpi');
+  await plat.setUpAgent(plat.agents.get('mockpi'));
+  const second = plat.callbackKeys.get('mockpi');
+  const post = key => fetch(`http://127.0.0.1:${p + 100}/webhook?agent=mockpi`, {
+    method: 'POST', headers: { 'Api-Key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent: 'mockpi', gpio: 5, value: 0 }),
+  }).then(r => r.status);
+  ok('A second setup issues a new key', first && second && first !== second);
+  ok('The new key is accepted', await post(second) === 200);
+  ok('The previous key is accepted for a while', await post(first) === 200);
+  ok('A wrong key is refused', await post('AAAAAAAAAAAA') === 401);
+  plat.previousKeys.delete('mockpi');
+  ok('Once forgotten, the previous key is refused', await post(first) === 401);
+  srv.close(); plat.listener?.close();
+}
+
+// Every pinCheck minutes each agent's pins are read once; a watched pin that changed since the
+// last value seen goes to its accessory (its event was missed). Buttons are left out.
+console.log('\n--- pin check: a missed change still shows');
+{
+  const p = port++;
+  const { server: srv, state: st } = await startMockAgent(p, 'mockpi');
+  const a = makeApi();
+  const plat = new CtrlPiPlatform(makeLog(), {
+    platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: p + 100,
+    agents: [{ name: 'mockpi', ip: '127.0.0.1', port: p, api_key: 'test-key' }],
+    devices: [
+      { agent: 'mockpi', name: 'Door', accessory: 'contact', gpio: 5 },
+      { agent: 'mockpi', name: 'Bell', accessory: 'button', gpio: 6 },
+    ],
+  }, a);
+  a.emit('didFinishLaunching');
+  await sleep(400);
+  const door = plat.handlers.find(x => x.device.name === 'Door');
+  const bell = plat.handlers.find(x => x.device.name === 'Bell');
+  const seen = [];
+  const doorEvent = door.onEvent.bind(door);
+  door.onEvent = e => {
+    seen.push(['door', e.gpio, e.value]);
+    doorEvent(e);
+  };
+  bell.onEvent = e => seen.push(['bell', e.gpio, e.value]);
+  ok('pinCheck defaults to 10 minutes', plat.pinCheckMinutes === 10);
+  await plat.checkPins();
+  ok('Nothing changed since setup: nothing sent', seen.length === 0, JSON.stringify(seen));
+  st.pins.set('5', 1); st.pins.set('6', 1);
+  await plat.checkPins();
+  ok('A changed pin goes to its accessory, a button does not', JSON.stringify(seen) === '[["door",5,1]]', JSON.stringify(seen));
+  await plat.checkPins();
+  ok('A value is reported once', seen.length === 1);
+  plat.dispatch('mockpi', { agent: 'mockpi', gpio: 5, value: 0, type: 'input' });
+  st.pins.set('5', 0);
+  await plat.checkPins();
+  ok('A value an event already brought is not sent again', seen.length === 2 && seen[1][2] === 0, JSON.stringify(seen));
+  plat.agents.get('mockpi').markUnreachable?.();
+  st.pins.set('5', 1);
+  await plat.checkPins();
+  ok('An unreachable agent is not checked', seen.length === 2, JSON.stringify(seen));
+  srv.close(); plat.listener?.close();
+  const off = new CtrlPiPlatform(makeLog(), { platform: 'ctrlPi', sharedConfigPath: NO_SHARED, pinCheck: 0, devices: [] }, makeApi());
+  const bad = new CtrlPiPlatform(makeLog(), { platform: 'ctrlPi', sharedConfigPath: NO_SHARED, pinCheck: 5000, devices: [] }, makeApi());
+  ok('pinCheck 0 turns it off, a bad value falls back to 10', off.pinCheckMinutes === 0 && bad.pinCheckMinutes === 10);
+}
+
+// At setup: a zone still running shows as on, a zone the agent turns off is followed, and the
+// master switch is the user's, not forced on by every setup.
+console.log('\n--- irrigation: state at setup and from the agent');
+{
+  const p = port++;
+  const { server: srv, state: st } = await startMockAgent(p, 'mockpi');
+  st.pins.set('20', 1);
+  const a = makeApi();
+  const plat = new CtrlPiPlatform(makeLog(), {
+    platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: p + 100,
+    agents: [{ name: 'mockpi', ip: '127.0.0.1', port: p, api_key: 'test-key' }],
+    devices: [{ agent: 'mockpi', name: 'Sprinklers', accessory: 'irrigation', zones: [{ gpio: 20, name: 'Lawn' }, { gpio: 21, name: 'Beds' }] }],
+  }, a);
+  a.emit('didFinishLaunching');
+  await sleep(400);
+  const h = plat.handlers.find(x => x.device.name === 'Sprinklers');
+  const C = a.hap.Characteristic;
+  ok('Zone pins are watched', st.config.gpios['20']?.watched === true && st.config.gpios['21']?.watched === true, JSON.stringify(st.config.gpios));
+  ok('A zone running at setup shows on', h.childServices.get(20).active === 1 && h.childServices.get(21).active === 0);
+  ok('Master in use follows the running zone', h.inUse === C.InUse.IN_USE);
+  ok('Setup writes no zone', !st.calls.some(c => c.path.startsWith('/gpio/write/')));
+  h.onEvent({ gpio: 20, value: 0 });
+  ok('A zone the agent turns off shows off', h.childServices.get(20).active === 0 && h.inUse === C.InUse.NOT_IN_USE);
+  await h.service.getCharacteristic('Active').handlers.set(0);
+  await h.configureAgent();
+  ok('Master switch turned off stays off after setup', h.active === 0 && h.accessory.context.active === 0);
+  srv.close(); plat.listener?.close();
+}
+
+// An outlet's in-use pin is read at setup, and a switch found on starts its tooLong timer.
+console.log('\n--- outlet: in use and tooLong at setup');
+{
+  const p = port++;
+  const { server: srv, state: st } = await startMockAgent(p, 'mockpi');
+  st.pins.set('11', 1);
+  st.pins.set('12', 0);
+  const a = makeApi();
+  const plat = new CtrlPiPlatform(makeLog(), {
+    platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: p + 100,
+    agents: [{ name: 'mockpi', ip: '127.0.0.1', port: p, api_key: 'test-key' }],
+    devices: [{ agent: 'mockpi', name: 'Heater', accessory: 'outlet', gpio: 11, inUseGpio: 12, tooLong: 30 }],
+  }, a);
+  a.emit('didFinishLaunching');
+  await sleep(400);
+  const h = plat.handlers.find(x => x.device.name === 'Heater');
+  ok('Outlet in use read at setup', h.inUse === false && h.service.getCharacteristic('OutletInUse').value === false);
+  ok('An outlet on at setup starts its tooLong timer', h.on === true && h.onSince > 0 && !!h.tooLongTimer);
+  const since = h.onSince;
+  await sleep(5);
+  await h.configureAgent();
+  ok('A second setup keeps the tooLong start', h.onSince === since);
+  clearTimeout(h.tooLongTimer);
+  srv.close(); plat.listener?.close();
+}
+
 // A Homebridge restart must leave an output alone: re-sending an unchanged pin config
 // makes the agent re-claim the pin, which can glitch a relay.
 console.log('\n--- restart: unchanged pins are not reconfigured');
@@ -587,6 +792,7 @@ console.log('\n--- restart: unchanged pins are not reconfigured');
 // A valve never closes by itself and shows no timer in Home unless valveDuration says so.
 console.log('\n--- valve: default run time');
 {
+  const { server: valveAgent } = await startMockAgent(9691, 'mockpi');
   const a = makeApi();
   const plat = new CtrlPiPlatform(makeLog(), {
     platform: 'ctrlPi', sharedConfigPath: NO_SHARED, webhookPort: 9690,
@@ -607,6 +813,7 @@ console.log('\n--- valve: default run time');
     await svc('LatchTimed').getCharacteristic('SetDuration').handlers.get() === 600
     && svc('LatchTimed').testCharacteristic('RemainingDuration'));
   plat.listener?.close();
+  valveAgent.close();
 }
 
 // An agent that is offline when Homebridge starts must still get set up once it is back,

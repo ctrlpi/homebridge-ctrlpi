@@ -1,7 +1,7 @@
 # Homebridge ctrlPi
 
 [![Platform: Homebridge](https://img.shields.io/badge/platform-Homebridge%201.8%20%7C%202.0%2B-006400.svg)](#install)
-[![Version 0.9.85](https://img.shields.io/badge/version-0.9.85-blue.svg)](https://github.com/ctrlpi/homebridge-ctrlpi/tags)
+[![Version 0.9.91](https://img.shields.io/badge/version-0.9.91-blue.svg)](https://github.com/ctrlpi/homebridge-ctrlpi/tags)
 [![Auth: Api-Key](https://img.shields.io/badge/auth-Api--Key-orange.svg)](#authentication)
 [![Agents: Pi, Pico & ESP32](https://img.shields.io/badge/agents-Pi%2C%20Pico%20%26%20ESP32-006400.svg)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-188038.svg)](LICENSE)
@@ -209,7 +209,7 @@ The settings form will not save while any device breaks a rule (the check mark a
 
 - Device and agent names must not be blank, and a device name must be unique on its agent. Pin-backed devices need `gpio`, measured sensors a non-blank `script`, and shades (unless `pulse: true`) and motorized locks and latching valves `closeGpio`.
 - Pins accept non-negative integers or digit strings, including `0`; optional pins may be left blank.
-- Pulse and travel times are in seconds (at least `0.001`), `interval` in whole seconds (`0` reads once at start only, up to `3600` in the form), and `rescan` and `tooLong` in whole minutes. `valveDuration` and zone durations are in minutes, up to `60`, the longest run HomeKit can show.
+- Pulse and travel times are in seconds (at least `0.001`), `interval` in whole seconds (`0` reads once at start only, up to `3600` in the form), and `rescan`, `pinCheck` and `tooLong` in whole minutes. `valveDuration` and zone durations are in minutes, up to `60`, the longest run HomeKit can show.
 - An irrigation system can be saved before it has zones, and the form's empty zone row is ignored. A zone counts as used once it has a name or a GPIO. It needs a GPIO; without a name it is called `GPIO <pin>`. A zone that breaks a rule is skipped and the rest of the system stays.
 
 ## Platform fields
@@ -220,6 +220,7 @@ The settings form will not save while any device breaks a rule (the check mark a
 | `devices` | `[]` | The accessories, see [Accessories](#accessories). |
 | `agents` | no filter | `{ mode, list }`, see [Agents](#agents). |
 | `rescan` | `60` | Background discovery interval in minutes, `0` to disable. |
+| `pinCheck` | `10` | Minutes between reads of every watched pin, so a change whose event was missed still shows in Home. `0` to disable, up to `1440`. |
 | `sharedConfigPath` | `/home/pi/.ctrlpi/agents-config.json` | The shared agent list, read only. |
 | `localConfigPath` | `<storage>/ctrlpi-agents-config.json` | The plugin's own agent list, in Homebridge's storage folder. JSON only. |
 | `webhookPort` | `8318` | Port of the plugin's event listener. JSON only. |

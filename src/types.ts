@@ -109,6 +109,7 @@ export interface CtrlPiPlatformConfig {
   devices?: DeviceConfig[];
   webhookPort?: number;
   rescan?: number;
+  pinCheck?: number;
 }
 
 /** One pin record as `/gpio/read` returns it. */

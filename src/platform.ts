@@ -13,7 +13,7 @@ import { AgentLocator } from './discovery.js';
 import {
   saveAgent, saveAgentList, loadReconciledAgents, DEFAULT_SHARED_PATH, LOCAL_FILE,
 } from './shared-config.js';
-import { validateConfiguration, validateRescan } from './validation.js';
+import { validateConfiguration, validatePinCheck, validateRescan } from './validation.js';
 import type { CtrlPiAccessory } from './accessories/base.js';
 import { buildAccessory } from './accessories/factory.js';
 import { DEFAULT_AGENT_PORT, DEFAULT_WEBHOOK_PORT, PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
@@ -22,6 +22,10 @@ import { RED, paint } from './logging.js';
 
 /** How often an agent that could not be set up (offline at startup, say) is tried again. */
 const SETUP_RETRY_INTERVAL = 2 * 60_000;
+/** How long an agent's previous callback key is still accepted after a new one is pushed. */
+const KEY_GRACE = 60_000;
+/** How often each agent with devices is asked for /hello, to notice it going away or coming back. */
+const HEALTH_INTERVAL = 60_000;
 
 /** First non-internal IPv4 address, which is what an agent has to POST back to. */
 function localAddress(): Promise<string | undefined> {
@@ -98,6 +102,11 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
 
   /** Per-agent callback key. Regenerated on every setup, so a stale key stops working. */
   private readonly callbackKeys: Map<string, string> = new Map();
+  /**
+   * The key an agent had before its last setup, accepted for KEY_GRACE after the new one is
+   * pushed: an event the agent queued earlier, and its retries, still carry it. A timer deletes it.
+   */
+  private readonly previousKeys: Map<string, string> = new Map();
 
   /** Agents that answered the callback push, so their pins are configured. */
   private readonly setUp: Set<string> = new Set();
@@ -115,6 +124,10 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
   private readonly localPath: string;
   private readonly sharedPath: string;
   private readonly rescanMinutes: number;
+  /** Minutes between reads of every watched pin (0 = off), so a missed event still shows. */
+  private readonly pinCheckMinutes: number;
+  /** The last value seen for each watched pin, `${agent}:${gpio}`: from events, setup and checks. */
+  private readonly lastValues: Map<string, number> = new Map();
 
   /** Shared by every agent configured without an address: one sweep serves them all. */
   private readonly locator: AgentLocator;
@@ -127,7 +140,7 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
     this.devices = validateConfiguration(config, log);
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
-    this.version = '0.9.85';
+    this.version = '0.9.91';
     // Not in config.schema.json on purpose: the defaults are right for everyone, and
     // anyone who really needs to move them can still set them in the JSON by hand.
     this.webhookPort = (this.config.webhookPort as number) ?? DEFAULT_WEBHOOK_PORT;
@@ -137,6 +150,7 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
       ?? join(api.user?.storagePath?.() ?? '/var/lib/homebridge', LOCAL_FILE);
     this.sharedPath = (this.config.sharedConfigPath as string) ?? DEFAULT_SHARED_PATH;
     this.rescanMinutes = validateRescan(this.config.rescan, log);
+    this.pinCheckMinutes = validatePinCheck(this.config.pinCheck, log);
     this.locator = new AgentLocator(log, this.rescanMinutes, agent => {
       saveAgent(this.localPath, agent, this.sharedPath);
     });
@@ -152,6 +166,10 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
         }, this.rescanMinutes * 60 * 1000).unref();
       }
       setInterval(() => this.retrySetup(), SETUP_RETRY_INTERVAL).unref();
+      setInterval(() => this.checkHealth(), HEALTH_INTERVAL).unref();
+      if (this.pinCheckMinutes > 0) {
+        setInterval(() => this.checkPins(), this.pinCheckMinutes * 60_000).unref();
+      }
     });
     this.api.on('shutdown', () => this.listener?.close());
   }
@@ -246,7 +264,9 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
         existing.update(cfg);
         next.set(cfg.name, existing);
       } else {
-        next.set(cfg.name, new Agent(cfg, this.log, this.locator));
+        const agent = new Agent(cfg, this.log, this.locator);
+        agent.onReachability = up => this.reachabilityChanged(agent, up);
+        next.set(cfg.name, agent);
       }
     }
     this.agents = next;
@@ -360,6 +380,92 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
     this.started = true;
   }
 
+  /** The value of every watched pin as setup left it, the starting point for `checkPins()`. */
+  private async rememberPins(agent: Agent): Promise<void> {
+    try {
+      for (const [gpio, pin] of Object.entries(await agent.readAllPins())) {
+        if (this.routes.has(`${agent.name}:${gpio}`)) {
+          this.lastValues.set(`${agent.name}:${gpio}`, pin.value);
+        }
+      }
+    } catch (e) {
+      this.log.debug(`Could not read the pins of '${agent.name}' after setup:`, e);
+    }
+  }
+
+  /**
+   * Every `pinCheck` minutes: one read of all pins per agent that is set up and reachable. A
+   * watched pin whose value differs from the last one seen goes to its accessories as if its
+   * event had arrived (that event was missed). Buttons are left out: a value is not a press.
+   */
+  private async checkPins(): Promise<void> {
+    for (const agent of this.agents.values()) {
+      if (!this.setUp.has(agent.name) || !agent.reachable) {
+        continue;
+      }
+      let pins: Record<string, { value: 0 | 1 }>;
+      try {
+        pins = await agent.readAllPins();
+      } catch (e) {
+        this.log.debug(`Pin check of '${agent.name}' failed:`, e);
+        continue;
+      }
+      for (const [gpio, pin] of Object.entries(pins)) {
+        const key = `${agent.name}:${gpio}`;
+        const targets = (this.routes.get(key) ?? []).filter(h => h.deviceType !== 'button');
+        if (!targets.length) {
+          continue;
+        }
+        const last = this.lastValues.get(key);
+        this.lastValues.set(key, pin.value);
+        if (last === undefined || last === pin.value) {
+          continue;
+        }
+        this.log.info(`Pin check: ${agent.name} GPIO ${gpio} is now ${pin.value} (its event was missed)`);
+        for (const target of targets) {
+          try {
+            target.onEvent({ ...pin, gpio: Number(gpio), agent: agent.name } as WebhookEvent);
+          } catch (e) {
+            this.log.error('Error handling a pin check:', e);
+          }
+        }
+      }
+    }
+  }
+
+  /** Asks every agent that has accessories for /hello; Agent counts the misses. */
+  private checkHealth(): void {
+    if (!this.started) {
+      return;
+    }
+    for (const agent of this.agents.values()) {
+      if (this.handlers.some(h => h.agentName === agent.name)) {
+        agent.hello().catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * An agent that stops answering has its accessories shown as not responding; one that comes
+   * back is set up again (callback, pins and a fresh read of every accessory) and shown
+   * reachable once that is done.
+   */
+  private reachabilityChanged(agent: Agent, up: boolean): void {
+    if (!up) {
+      this.showReachable(agent.name, false);
+      return;
+    }
+    if (this.started) {
+      this.setUpAgent(agent).catch(e => this.log.error(`Could not set up agent '${agent.name}':`, e));
+    }
+  }
+
+  private showReachable(name: string, up: boolean): void {
+    for (const handler of this.handlers.filter(h => h.agentName === name)) {
+      handler.setReachable(up);
+    }
+  }
+
   /** Try again for every agent that has not been set up yet. */
   private retrySetup(): void {
     if (!this.started) {
@@ -389,6 +495,15 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
         return;
       }
       const key = randomBytes(9).toString('base64url').slice(0, 12);
+      const previous = this.callbackKeys.get(agent.name);
+      if (previous) {
+        this.previousKeys.set(agent.name, previous);
+        setTimeout(() => {
+          if (this.previousKeys.get(agent.name) === previous) {
+            this.previousKeys.delete(agent.name);
+          }
+        }, KEY_GRACE).unref();
+      }
       this.callbackKeys.set(agent.name, key);
       const url = `http://${host}:${this.webhookPort}/webhook?agent=${encodeURIComponent(agent.name)}`;
       try {
@@ -402,6 +517,8 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
           this.unreachable.add(agent.name);
           this.log.warn(message);
         }
+        agent.markUnreachable();
+        this.showReachable(agent.name, false);
         return;
       }
       this.unreachable.delete(agent.name);
@@ -422,6 +539,8 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
           }
         }
       }
+      await this.rememberPins(agent);
+      this.showReachable(agent.name, true);
     } finally {
       this.settingUp.delete(agent.name);
     }
@@ -447,7 +566,8 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
         const expected = this.callbackKeys.get(named);
         const presented = req.headers['api-key'];
 
-        if (!expected || presented !== expected) {
+        const previous = this.previousKeys.get(named);
+        if (!presented || (presented !== expected && presented !== previous)) {
           const agent = this.agents.get(named);
           if (agent && !agent.configured) {
             // One of ours that never took our URL and key (offline at startup, say), still
@@ -463,6 +583,7 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
           return;
         }
         res.writeHead(200).end();
+        this.agents.get(named)?.noteAnswer();
 
         let event: WebhookEvent;
         try {
@@ -481,6 +602,9 @@ export class CtrlPiPlatform implements DynamicPlatformPlugin {
   }
 
   private dispatch(agentName: string, event: WebhookEvent): void {
+    if (event.gpio !== undefined && event.value !== undefined) {
+      this.lastValues.set(`${agentName}:${event.gpio}`, Number(event.value));
+    }
     const targets = this.routes.get(`${agentName}:${event.gpio}`);
     if (!targets?.length) {
       this.log.debug(`No accessory wants ${agentName} gpio ${event.gpio}; ignoring.`);

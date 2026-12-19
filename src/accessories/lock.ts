@@ -48,7 +48,16 @@ export class LockAccessory extends CtrlPiAccessory {
     if (this.device.doorSensor !== undefined) {
       pins.push(this.device.doorSensor);
     }
+    if (this.followsPin && this.device.gpio !== undefined) {
+      pins.push(this.device.gpio);
+    }
     return pins;
+  }
+
+  // A fail-safe lock (type 1) with no locked sensor: its held pin is its state, so the pin is
+  // watched and every change to it (a write from elsewhere, the agent's restart) is followed.
+  private get followsPin(): boolean {
+    return this.wiring === 1 && this.device.lockedSensor === undefined;
   }
 
   async configureAgent(): Promise<void> {
@@ -80,7 +89,9 @@ export class LockAccessory extends CtrlPiAccessory {
         // Type 0 is pulse-to-unlock (momentary), type 2 pulsed, type 1 hold-to-lock.
         // For the pulsed types the agent caps the pin at the pulse length; type 1 has no cap.
         max: this.wiring === 1 ? 0 : (this.device.duration ?? 3),
-        ...(this.wiring === 1 ? {} : { init: 0 }),
+        // A fail-safe lock's held pin carries `init: "last"`, so it comes back locked or unlocked as it was when the agent reboots.
+        init: this.wiring === 1 ? 'last' : 0,
+        ...(this.followsPin ? { watched: true } : {}),
       });
     }
 
@@ -116,9 +127,20 @@ export class LockAccessory extends CtrlPiAccessory {
         this.log.warn(`${this.tag} ${this.where} - could not read lock sensor, assuming locked:`, e);
       }
     } else {
-      // If no locked sensor, we must assume it is locked at startup
-      this.lockCurrentState = C.LockCurrentState.SECURED;
+      // A fail-safe maglock's held pin is its state (1 = powered = locked). Any other lock
+      // without a locked sensor has nothing to read, so it is assumed locked at startup.
+      let secured = true;
+      if (this.wiring === 1 && this.device.gpio !== undefined) {
+        try {
+          secured = (await this.agent.readPin(this.device.gpio)).value === 1;
+        } catch (e) {
+          this.log.warn(`${this.tag} ${this.where} - could not read the lock pin, assuming locked:`, e);
+        }
+      }
+      this.lockCurrentState = secured ? C.LockCurrentState.SECURED : C.LockCurrentState.UNSECURED;
       this.service.updateCharacteristic(C.LockCurrentState, this.lockCurrentState);
+      this.service.updateCharacteristic(C.LockTargetState,
+        secured ? C.LockTargetState.SECURED : C.LockTargetState.UNSECURED);
     }
   }
 
@@ -202,8 +224,8 @@ export class LockAccessory extends CtrlPiAccessory {
       return;
     }
 
-    if (event.gpio === this.device.lockedSensor) {
-      // 1 = bolt thrown (`lockedSensorReversed` flips it).
+    if (event.gpio === this.device.lockedSensor || (this.followsPin && event.gpio === this.device.gpio)) {
+      // 1 = bolt thrown (`lockedSensorReversed` flips it), or a fail-safe lock's pin held on.
       const isSecured = event.value === 1;
       this.lockCurrentState = isSecured ? C.LockCurrentState.SECURED : C.LockCurrentState.UNSECURED;
       this.service.updateCharacteristic(C.LockCurrentState, this.lockCurrentState);

@@ -12,6 +12,7 @@ import type { DeviceConfig, WebhookEvent } from '../types.js';
 export abstract class CtrlPiAccessory {
   protected readonly service: Service;
   protected readonly log;
+  private reachable = true;
 
   constructor(
     protected readonly platform: CtrlPiPlatform,
@@ -44,6 +45,39 @@ export abstract class CtrlPiAccessory {
         this.accessory.removeService(svc);
       }
     }
+    this.guardReads();
+  }
+
+  /**
+   * While the agent is unreachable every read answers No Response, instead of a remembered
+   * state (a lock, valve, garage door or shades keep their state here, not on the agent).
+   */
+  private guardReads(): void {
+    const { HapStatusError, HAPStatus } = this.platform.api.hap;
+    const info = this.accessory.getService(this.platform.Service.AccessoryInformation);
+    for (const svc of this.accessory.services) {
+      if (svc === info) {
+        continue;
+      }
+      for (const characteristic of svc.characteristics) {
+        type Read = (...args: unknown[]) => unknown;
+        const read = (characteristic as unknown as { getHandler?: Read }).getHandler;
+        if (!read) {
+          continue;
+        }
+        characteristic.onGet(async (...args: unknown[]) => {
+          if (!this.reachable) {
+            throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+          }
+          return read.apply(characteristic, args) as never;
+        });
+      }
+    }
+  }
+
+  /** Shown as reachable or not: follows the agent (see CtrlPiPlatform). */
+  setReachable(up: boolean): void {
+    this.reachable = up;
   }
 
   protected async wrap<T>(work: () => Promise<T>): Promise<T> {
@@ -70,6 +104,11 @@ export abstract class CtrlPiAccessory {
   /** The configured device name */
   get name(): string {
     return this.device.name;
+  }
+
+  /** The device type from the config (`switch`, `contact`, `button`, ...). */
+  get deviceType(): string {
+    return this.device.accessory;
   }
 
   /** The name of the agent this accessory belongs to */

@@ -41,6 +41,13 @@ export function startMockAgent(port, name = 'mockpi') {
         }
         return send(200, { gpio: +m[1], ...JSON.parse(body || '{}') });
       }
+      if (p === '/gpio/read') {
+        const all = {};
+        for (const g of Object.keys(state.config.gpios)) {
+          all[g] = { gpio: +g, value: state.pins.get(g) ?? 0, type: state.config.gpios[g]?.type || 'input' };
+        }
+        return send(200, all);
+      }
       if ((m = p.match(/^\/gpio\/read\/(\d+)$/))) {
         const v = state.pins.get(m[1]) ?? 0;
         return send(200, { gpio: +m[1], value: v, type: (state.config.gpios[m[1]]?.type) || 'input' });

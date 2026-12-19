@@ -821,6 +821,15 @@
                 "maximum": 35791,
                 "placeholder": "60"
             },
+            "pinCheck": {
+                "title": "Pin Check Interval",
+                "description": "How often every watched pin is read again, in minutes, so a change whose event was missed still shows in Home. Default 10. Set to 0 to disable.",
+                "type": "integer",
+                "default": 10,
+                "minimum": 0,
+                "maximum": 1440,
+                "placeholder": "10"
+            },
             "agents": {
                 "title": "Agent Filter",
                 "description": "Optional whitelist or blacklist to restrict which shared agents this bridge can drive.",
@@ -979,6 +988,10 @@
                 "agents.list",
                 {
                     "key": "rescan",
+                    "type": "integer"
+                },
+                {
+                    "key": "pinCheck",
                     "type": "integer"
                 },
                 "sharedConfigPath"

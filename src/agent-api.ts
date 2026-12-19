@@ -5,6 +5,8 @@ import type { AgentConfig, PinInfo } from './types.js';
 import { CALLBACK_FIELD, CALLBACK_KEY_FIELD, DEFAULT_AGENT_KEY, DEFAULT_AGENT_PORT } from './settings.js';
 
 const REQUEST_TIMEOUT = 8000;
+/** Misses in a row (requests with no answer) before an agent counts as unreachable. */
+const MISSES_TO_DOWN = 2;
 
 export class AgentError extends Error {}
 
@@ -67,6 +69,42 @@ export class Agent {
    * re-push rather than being trusted.
    */
   configured = false;
+
+  /**
+   * Whether the agent answers. A request that gets no answer (the platform's periodic /hello
+   * included) is a miss, and MISSES_TO_DOWN in a row mark it unreachable, so one lost packet
+   * changes nothing. Any answer, or an event carrying its key, marks it reachable again.
+   * `onReachability` hears only the changes.
+   */
+  reachable = true;
+  private misses = 0;
+  onReachability?: (up: boolean) => void;
+
+  noteAnswer(): void {
+    this.misses = 0;
+    this.changeReach(true);
+  }
+
+  private noteMiss(): void {
+    if (++this.misses >= MISSES_TO_DOWN) {
+      this.changeReach(false);
+    }
+  }
+
+  /** An agent that could not be set up counts as unreachable at once. */
+  markUnreachable(): void {
+    this.misses = MISSES_TO_DOWN;
+    this.changeReach(false);
+  }
+
+  private changeReach(up: boolean): void {
+    if (this.reachable === up) {
+      return;
+    }
+    this.reachable = up;
+    this.log.info(`Agent '${this.name}' is ${up ? 'reachable again' : 'unreachable'}.`);
+    this.onReachability?.(up);
+  }
 
   constructor(
     cfg: AgentConfig,
@@ -150,6 +188,7 @@ export class Agent {
       throw new AgentError(`Agent '${this.name}' is still being located.`);
     }
     if (!await this.resolving) {
+      this.noteMiss();
       throw new AgentError(`Agent '${this.name}' was not found on the network.`);
     }
     return this.address!;
@@ -171,6 +210,7 @@ export class Agent {
         signal: controller.signal,
       });
       const text = await res.text();
+      this.noteAnswer(); // any status is an answer
       if (!res.ok) {
         throw new AgentError(`${method} ${path} on '${this.name}' returned ${res.status}: ${text.slice(0, 200)}`);
       }
@@ -185,6 +225,7 @@ export class Agent {
         this.address = undefined;
         this.configured = false;
       }
+      this.noteMiss();
       const reason = e instanceof Error && e.name === 'AbortError' ? `timed out after ${REQUEST_TIMEOUT}ms` : String(e);
       throw new AgentError(`${method} ${path} on '${this.name}' failed: ${reason}`);
     } finally {
@@ -219,6 +260,11 @@ export class Agent {
     const result = await this.request<Record<string, unknown>>('POST', `/gpio/config/${gpio}`, cfg);
     this.storedPins[String(gpio)] = { ...cfg, ...result };
     return result;
+  }
+
+  /** Every configured pin, keyed by its number (`GET /gpio/read`). */
+  async readAllPins(): Promise<Record<string, PinInfo>> {
+    return this.request('GET', '/gpio/read', undefined, false);
   }
 
   async readPin(gpio: number): Promise<PinInfo> {

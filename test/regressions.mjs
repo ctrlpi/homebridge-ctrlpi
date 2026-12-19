@@ -156,6 +156,57 @@ const valveWithPull = new ValveAccessory(platform, new FakeAccessory('Valve', 'v
 await valveWithPull.configureAgent();
 assert.equal(calls.find(c => c[0] === 'config' && c[1] === 14)[2].pullup, 'none', 'valve inUseGpio respects configured pullup');
 
+// A valve's run time goes to the agent as `duration`, so it still closes if Homebridge restarts mid-run
+{
+  const writes = [];
+  const valveAgent = {
+    name: 'pi',
+    configurePin: async () => ({}),
+    readPin: async gpio => ({ gpio, value: gpio === 17 ? 1 : 0 }),
+    writePin: async (...args) => writes.push(args),
+  };
+  const makeValve = (name, extra) => new ValveAccessory(platform, new FakeAccessory(name, name), valveAgent, {
+    name, agent: 'pi', accessory: 'valve', gpio: 15, ...extra,
+  });
+
+  const timed = makeValve('Timed', { valveDuration: 2 });
+  await timed.setActive(1);
+  clearTimeout(timed.closeTimer);
+  assert.deepEqual(writes.at(-1), [15, 1, 120_000], 'timed valve opens with its run time as duration');
+
+  const normallyOpen = makeValve('NO', { valveType: 1, valveDuration: 1 });
+  await normallyOpen.setActive(1);
+  clearTimeout(normallyOpen.closeTimer);
+  assert.deepEqual(writes.at(-1), [15, 0, 60_000], 'normally open valve opens with a timed 0');
+
+  // An open valve given a new run is closed first, so the agent's revert ends closed
+  const again = makeValve('Again', { valveDuration: 2 });
+  await again.setActive(1);
+  writes.length = 0;
+  await again.setActive(1);
+  clearTimeout(again.closeTimer);
+  assert.deepEqual(writes, [[15, 0], [15, 1, 120_000]], 'reopening an open valve closes it first');
+
+  const plain = makeValve('Plain', {});
+  await plain.setActive(1);
+  await plain.setActive(0);
+  assert.deepEqual(writes.slice(-2), [[15, 1, undefined], [15, 0, undefined]], 'no run time and closing send no duration');
+
+  // A latching valve with a position sensor starts where the sensor says, and nothing is pulsed
+  writes.length = 0;
+  const latch = makeValve('Latch', { valveType: 2, closeGpio: 16, inUseGpio: 17 });
+  await latch.configureAgent();
+  assert.equal(latch.service.getCharacteristic(api.hap.Characteristic.Active).value, 1, 'latching valve Active follows its sensor at startup');
+  assert.deepEqual(writes, [], 'latching valve setup writes nothing');
+
+  // ...and follows it later, including when it is moved by hand
+  latch.onEvent({ gpio: 17, value: 0 });
+  assert.equal(latch.service.getCharacteristic(api.hap.Characteristic.Active).value, 0, 'latching valve Active follows its sensor after startup');
+  latch.onEvent({ gpio: 17, value: 1 });
+  assert.equal(latch.service.getCharacteristic(api.hap.Characteristic.Active).value, 1, 'latching valve opened by hand shows Active');
+  assert.deepEqual(writes, [], 'following the sensor writes nothing');
+}
+
 // Lock with single pullup setting both sensors
 calls.length = 0;
 const lockPull = new LockAccessory(platform, new FakeAccessory('LockPull', 'lock'), agent, {

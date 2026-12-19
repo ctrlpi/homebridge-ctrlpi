@@ -65,7 +65,9 @@ export class SwitchLikeAccessory extends CtrlPiAccessory {
       // A pulse is timed by the AGENT: `max` caps how long the pin may stay driven,
       // so a plugin restart mid-pulse cannot leave the pin latched on.
       max: this.device.pulse ? (this.device.duration ?? 2) : 0,
-      ...(this.device.pulse ? { init: 0 } : {}),
+      // A held pin (no pulse) carries `init: "last"`: the agent saves its level on every write and
+      // restores it when it starts, so a light that was on is still on after the agent reboots.
+      init: this.device.pulse ? 0 : 'last',
     });
     if (this.device.inUseGpio !== undefined) {
       await this.agent.configurePin(this.device.inUseGpio, {
@@ -75,10 +77,18 @@ export class SwitchLikeAccessory extends CtrlPiAccessory {
         pullup: this.device.pullup ?? 'up',
         watched: true,
       });
+      this.inUse = (await this.agent.readPin(this.device.inUseGpio)).value === 1;
+      if (this.device.accessory === 'outlet') {
+        this.service.updateCharacteristic(this.platform.Characteristic.OutletInUse, this.inUse);
+      }
     }
     const pin = await this.agent.readPin(this.device.gpio);
     this.on = pin.value === 1;
     this.service.updateCharacteristic(this.platform.Characteristic.On, this.on);
+    // A switch found on is timed for `tooLong` from now; one already timed keeps its start.
+    if (!this.on || !this.onSince) {
+      this.trackTooLong(this.on);
+    }
   }
 
   private async getOn(): Promise<CharacteristicValue> {

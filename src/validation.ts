@@ -16,6 +16,8 @@ const MAX_SECONDS = 2147478;
 const MAX_POLL_SECONDS = 2147483;
 const MAX_MINUTES = 35791;
 const DEFAULT_RESCAN = 60;
+const DEFAULT_PIN_CHECK = 10;
+const MAX_PIN_CHECK = 1440;
 
 type Raw = Record<string, unknown>;
 
@@ -210,6 +212,18 @@ export function validateConfiguration(config: unknown, log: Logging): DeviceConf
     devices.push(device as unknown as DeviceConfig);
   }
   return devices;
+}
+
+/** Minutes between reads of every watched pin: `pinCheck` when valid, else the default (0 = off). */
+export function validatePinCheck(value: unknown, log: Logging): number {
+  if (value === undefined) {
+    return DEFAULT_PIN_CHECK;
+  }
+  if (!isWhole(value, 0, MAX_PIN_CHECK)) {
+    log.warn(`pinCheck must be whole minutes from 0 to ${MAX_PIN_CHECK}, using ${DEFAULT_PIN_CHECK}`);
+    return DEFAULT_PIN_CHECK;
+  }
+  return value;
 }
 
 /** The discovery interval in minutes: `rescan` when valid, else the default. */
